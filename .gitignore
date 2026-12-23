@@ -1,0 +1,7 @@
+﻿data/
+kello/
+__pycache__/
+cache/
+*.tif
+*.gpkg
+*.npz
