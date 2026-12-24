@@ -5,3 +5,5 @@ cache/
 *.tif
 *.gpkg
 *.npz
+
+DiffSWE2d-main/
