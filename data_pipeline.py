@@ -10,7 +10,7 @@ from scipy.ndimage import gaussian_filter
 from rasterio.warp import reproject
 from rasterio.warp import Resampling
 import os
-
+from shapely.geometry import box
 
 
 
@@ -58,9 +58,13 @@ with rasterio.open(dem_path) as src:
     print(src.crs, src.shape, src.read(1).min(), src.read(1).max())
 
 bbox_for_city =  (bbox) # any of the inputed city name
-gdf = ox.features_from_bbox(bbox, tags={"building": True})
-gdf = gdf[gdf.geom_type.isin(["Polygon", "MultiPolygon"])]
-gdf.to_file(rf"C:\vscode\data\{city}_buildings.gpkg", driver="GPKG", engine="pyogrio")
+gpkg_path = Path(rf"C:\vscode\data\{city}_buildings.gpkg")
+if gpkg_path.exists():
+    gdf = gpd.read_file(gpkg_path)
+else:
+    gdf = ox.features_from_bbox(bbox, tags={"building": True})
+    gdf = gdf[gdf.geom_type.isin(["Polygon", "MultiPolygon"])]
+    gdf.to_file(rf"C:\vscode\data\{city}_buildings.gpkg", driver="GPKG", engine="pyogrio")
 print(len(gdf), gdf.crs)
 
 gdf_utm = gdf.to_crs(epsg)
@@ -68,19 +72,32 @@ gdf_utm = gdf.to_crs(epsg)
 
 
 
-def make_input_mask(gdf_utm,  out_shape=(256, 256), burn=1, fill=0, dtype="float32"):
-    minx, miny, maxx, maxy = gdf_utm.total_bounds
+def make_input_mask(gdf_utm, bbox, epsg, out_shape=(256, 256), burn=1, fill=0, dtype="float32"):
+    minx, miny, maxx, maxy = gpd.GeoSeries([box(*bbox)], crs="EPSG:4326").to_crs(epsg).total_bounds
 
 
 
     transform = from_bounds(minx, miny, maxx, maxy , out_shape[1], out_shape[0])
 
-    shapes = (
+    shapes = [
         (geom, burn)
         for geom in gdf_utm.geometry
         if geom is not None and not geom.is_empty
 
-    )
+    ]
+    ## rasterize at 4x finer resolution (1024, 1024 -. 3.3 sub-pixels)
+    
+    fine_shape = (out_shape[0] *4, out_shape[1] * 4)
+    fine_transform = from_bounds(minx, miny, maxx, maxy, fine_shape[1], fine_shape[0])
+    fine_mask = rasterize(shapes, out_shape=fine_shape, transform=fine_transform, fill=fill, dtype="float32")
+    ## block average 4x4 sub pixels  which give the building coverage ration lambda_b in [0, 1]
+    
+    lambda_b = fine_mask.reshape(out_shape[0], 4, out_shape[1], 4).mean(axis=(1, 3))
+    
+    ## compute wall edge obstruction density lamda_w and calculate continous manning's n
+    gy, gx = np.gradient(lambda_b)
+    lambda_w = np.hypot(gx, gy)
+    roughness = (0.020 + 0.280 * (lambda_b ** 2) + 0.150 * lambda_w).astype("float32")
 
     building_blocks = rasterize(
         shapes,
@@ -90,10 +107,10 @@ def make_input_mask(gdf_utm,  out_shape=(256, 256), burn=1, fill=0, dtype="float
         dtype=dtype,
     )
 
-    return (building_blocks, transform)
+    return (building_blocks, transform, roughness)
 
 
-mask, transform = make_input_mask(gdf_utm)
+mask, transform , roughness= make_input_mask(gdf_utm, bbox, epsg)
 print(transform)
 
 raw_elev = np.zeros((256, 256), dtype="float32")
@@ -110,18 +127,20 @@ with rasterio.open(dem_path) as src:
     )
 
 print(raw_elev.min(), raw_elev.max())
-dy, dx = np.gradient(raw_elev, 13.5)
+dx, dy = float(abs(transform.a)), float(abs(transform.e))
+dy_grad, dx_grad = (np.gradient(raw_elev, dy, dx))
+slop = np.hypot(dx_grad, dy_grad).astype("float32")
 
-slop = np.hypot(dx, dy).astype("float32")
 
-rel_elev = np.clip(raw_elev - gaussian_filter(raw_elev, sigma=25), 0, None).astype("float32") # the gaussian bell curve is adding so that when we train the model the large elevation different doesnt confuse the model so we normalise it with a standard deviation (the sigma) of 25
 
-roughness = np.where(mask==1, 0.015, 0.050).astype("float32")
+rel_elev = np.clip(raw_elev - gaussian_filter(raw_elev, sigma=25), -20, 20).astype("float32") # the gaussian bell curve is adding so that when we train the model the large elevation different doesnt confuse the model so we normalise it with a standard deviation (the sigma) of 25
+
+
 
 stack = np.stack([rel_elev, slop, mask, roughness], axis=0)
 #tensor_stack = torch.tensor(stack, dtype=torch.float32).unsqueeze(0)
 
-np.savez_compressed(rf"C:\vscode\data\{city}_static.npz", x_static=stack, raw_elev=raw_elev, transform=np.array(transform))
+np.savez_compressed(rf"C:\vscode\data\{city}_static.npz", x_static=stack, raw_elev=raw_elev, transform=np.array(transform), dx=np.float32(dx), dy=np.float32(dy))
 
 print(f"saved {stack.shape} max rel_elev {rel_elev.max()} max slope {slop.max()}")
 
