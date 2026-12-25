@@ -6,13 +6,20 @@ from diffswe2d import SWE2D, SWEConfig, RainfallForcing
 
 
 def sample_lhs_pairs(rain_range, level_range, n_samples=500, seed=42):
+    if level_range[0] == level_range[1]:
+     sampler = qmc.LatinHypercube(d=1, seed=seed)
+     unit_samples = sampler.random(n=n_samples)
+     rains = qmc.scale(unit_samples, [rain_range[0]], [rain_range[1]]).ravel()
+
+    
+     return [(float(r), float(level_range[0])) for r in rains]
     sampler = qmc.LatinHypercube(d=2, seed=seed)
     unit_samples = sampler.random(n=n_samples)
     scaled = qmc.scale(
-        unit_samples,
-        l_bounds = [rain_range[0], level_range[0]],
-        u_bounds = [rain_range[1], level_range[1]],
-    )
+            unit_samples,
+            l_bounds = [rain_range[0], level_range[0]],
+            u_bounds = [rain_range[1], level_range[1]],
+        )
     return [(float(r), float(lvl)) for r, lvl in scaled]
 
 CITY_SCENARIO =  {
@@ -150,7 +157,6 @@ def simulate_area(city, duration_s=600.0):
 if __name__ == "__main__":
     for c in ["mombasa", "nairobi", "kisumu"]:
         simulate_area(c, duration_s=600.0)
-
             
 
 
