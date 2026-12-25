@@ -128,19 +128,29 @@ with rasterio.open(dem_path) as src:
 
 print(raw_elev.min(), raw_elev.max())
 dx, dy = float(abs(transform.a)), float(abs(transform.e))
-dy_grad, dx_grad = (np.gradient(raw_elev, dy, dx))
+
+## smooth COP30 stair-step noise before gradients, and burni 10m building walls into bed elevation
+
+smooth_elev = gaussian_filter(raw_elev, sigma=0.8).astype("float32")
+bed_elev = (smooth_elev + mask * 10).astype("float32")
+
+## keep signed directional slopes normalized so Pi-Unet knows downhill flow vectors
+
+dy_grad, dx_grad = (np.gradient(smooth_elev, dy, dx))
 slop = np.hypot(dx_grad, dy_grad).astype("float32")
+dx_grad = np.clip(dx_grad, -1.0, 1.0).astype("float32")
+dy_grad = np.clip(dy_grad, -1.0, 1.0).astype("float32")
 
 
 
-rel_elev = np.clip(raw_elev - gaussian_filter(raw_elev, sigma=25), -20, 20).astype("float32") # the gaussian bell curve is adding so that when we train the model the large elevation different doesnt confuse the model so we normalise it with a standard deviation (the sigma) of 25
+rel_elev = np.clip(smooth_elev - gaussian_filter(raw_elev, sigma=25), -20, 20).astype("float32") # the gaussian bell curve is adding so that when we train the model the large elevation different doesnt confuse the model so we normalise it with a standard deviation (the sigma) of 25
 
 
+## gives 6 output channels
+stack = np.stack([rel_elev, slop, dx_grad, dy_grad,  mask, roughness], axis=0)
 
-stack = np.stack([rel_elev, slop, mask, roughness], axis=0)
-#tensor_stack = torch.tensor(stack, dtype=torch.float32).unsqueeze(0)
 
-np.savez_compressed(rf"C:\vscode\data\{city}_static.npz", x_static=stack, raw_elev=raw_elev, transform=np.array(transform), dx=np.float32(dx), dy=np.float32(dy))
+np.savez_compressed(rf"C:\vscode\data\{city}_static.npz", x_static=stack, raw_elev=bed_elev, transform=np.array(transform), dx=np.float32(dx), dy=np.float32(dy))
 
 print(f"saved {stack.shape} max rel_elev {rel_elev.max()} max slope {slop.max()}")
 
