@@ -3,28 +3,29 @@ import numpy as np
 import torch
 from scipy.stats import qmc
 from diffswe2d import SWE2D, SWEConfig, RainfallForcing
+Device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def sample_lhs_pairs(rain_range, level_range, n_samples=500, seed=42):
-    if level_range[0] == level_range[1]:
-     sampler = qmc.LatinHypercube(d=1, seed=seed)
-     unit_samples = sampler.random(n=n_samples)
-     rains = qmc.scale(unit_samples, [rain_range[0]], [rain_range[1]]).ravel()
+def sample_batched_grid(rain_range, level_range,n_rain=16,  n_level=16, seed=42):
+    rains = qmc.scale(qmc.LatinHypercube(d=1, seed=seed).random(n=n_rain),
+                      [rain_range[0]], 
+                       [rain_range[1]]
+                     ).ravel()
+    pairs = []
+    for i, r in enumerate(rains):
+        if level_range[0] == level_range[1]:
+            lvls = [level_range[0]] * n_level
+        else:
+            lvls = qmc.scale(qmc.LatinHypercube(d=1, seed=seed + i + 1).random(n=n_level), [level_range[0]], [level_range[1]]).ravel()
+        pairs.extend([(float(r), float(lvl)) for lvl in lvls])
+    return pairs
+        
 
-    
-     return [(float(r), float(level_range[0])) for r in rains]
-    sampler = qmc.LatinHypercube(d=2, seed=seed)
-    unit_samples = sampler.random(n=n_samples)
-    scaled = qmc.scale(
-            unit_samples,
-            l_bounds = [rain_range[0], level_range[0]],
-            u_bounds = [rain_range[1], level_range[1]],
-        )
-    return [(float(r), float(lvl)) for r, lvl in scaled]
+
 
 CITY_SCENARIO =  {
     "mombasa" : {
-        "npz": r"C:\vscode\data\mombasa_static.npz",
+        "npz": r"/kaggle/input/datasets/abdix0/pi-unet-dataset/mombasa_static.npz",
         "boundaries": {
             "left": "water_level", ## kilindini habour
             "right" : "water_level", # tudor creek/ indian ocean
@@ -33,11 +34,12 @@ CITY_SCENARIO =  {
         },
 
         
-        "pairs": sample_lhs_pairs((20.0, 180.0), (0.5, 3.5),  n_samples=500, seed=42),
+        "pairs": sample_batched_grid((20.0, 180.0), (0.5, 3.5),  n_rain=16, n_level=16, seed=42),
+        
     },
     
     "nairobi" : {
-        "npz": r"C:\vscode\data\nairobi_static.npz",
+        "npz": r"/kaggle/input/datasets/abdix0/pi-unet-dataset/nairobi_static.npz",
         "boundaries": {
             "left": "transmissive", 
             "right" : "transmissive", 
@@ -46,7 +48,7 @@ CITY_SCENARIO =  {
         },
 
         
-        "pairs":  sample_lhs_pairs((20.0, 180.0), (0.0, 0.0),  n_samples=500, seed=43),
+        "pairs":  sample_batched_grid((20.0, 180.0), (0.0, 0.0),  n_rain=16, n_level=16, seed=43),
 
      
 
@@ -55,14 +57,14 @@ CITY_SCENARIO =  {
     },
 
     "kisumu" : {
-        "npz": r"C:\vscode\data\kisumu_static.npz",
+        "npz": r"/kaggle/input/datasets/abdix0/pi-unet-dataset/kisumu_static.npz",
         "boundaries" : {
             "left": "water_level", ## winam gulf (lake victoria)
             "right" : "transmissive", # southern shoreline
             "bottom": "water_level", ## inland cbd
             "top": "transmissive", ## inland northern side
         },
-        "pairs":  sample_lhs_pairs((20.0, 180.0), (1133.2, 1135.0),  n_samples=500, seed=44),
+        "pairs":  sample_batched_grid((20.0, 180.0), (1133.2, 1135.0),  n_rain=16, n_level=16, seed=44),
         
     },
     
@@ -70,82 +72,87 @@ CITY_SCENARIO =  {
 }
 
 
-def simulate_area(city, duration_s=600.0):
+def simulate_area(city, duration_s=600.0, batch_size=16):
     spec = CITY_SCENARIO[city]
     data = np.load(spec["npz"])
     x_static = data["x_static"]
-    bed = torch.tensor(data["raw_elev"], dtype=torch.float32)
+    bed = torch.tensor(data["raw_elev"], dtype=torch.float32, device=Device)
     ## indexed x_static 5 because the output channel has increased to 6 and roughness is the last
-    roughness = torch.tensor(x_static[5], dtype=torch.float32)
+    roughness = torch.tensor(x_static[5], dtype=torch.float32, device=Device)
     dx = float(data["dx"])
     dy = float(data["dy"])
     x_list, y_list, times = [], [], []
     infil_ms = 10.0 / 3_600_000.0
     bcs = spec["boundaries"]
     has_water_bc = "water_level" in bcs.values()
+    pairs = spec["pairs"]
     
-    for  idx,  (rain_mmhr, level_m) in enumerate(spec["pairs"], start=1):
-        rain_ms = rain_mmhr/3_600_000.0
-        rain_forcing = RainfallForcing(
-            times=torch.tensor([0.0, duration_s], dtype=torch.float32),
-            rates=torch.full((2, 1, 256, 256), rain_ms, dtype=torch.float32)
-                        )
-        config = SWEConfig(
-        frictionmodel="manning",
-        constant_level=level_m,
-        boundary_left=bcs["left"],
-        boundary_right=bcs["right"],
-        boundary_top=bcs["top"],
-        boundary_bottom=bcs["bottom"],
+    
+    config = SWEConfig(
+    frictionmodel="manning",
+    constant_level=0.0,
+    boundary_left=bcs["left"],
+    boundary_right=bcs["right"],
+    boundary_top=bcs["top"],
+    boundary_bottom=bcs["bottom"],
          )
-        solver = SWE2D(
-        bed_reference=bed,
-        roughness_length=roughness,
-        dx=dx,
-        dy=dy,
-        config=config,
-        train_dem=False,
-        rainfall=rain_forcing,
-         )
-        U0 = torch.zeros((1, 3, 256, 256), dtype=torch.float32)
-        if has_water_bc:
-            
-            U0[0, 0] = torch.clamp(level_m - bed, min=0.0)
-            surge_head = max(level_m - float(bed.min()), 0.0)
-        else:
-            
-            surge_head = 0.0
+    for start in range(0, len(pairs), batch_size) :
+            batch = pairs[start: start + batch_size]
+            B = len(batch)
+            rain_t = torch.tensor([p[0] for p in batch], dtype=torch.float32, device=Device)
+            levels_t = torch.tensor([p[1] for p in batch], dtype=torch.float32, device=Device)
 
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            U_out, _ = solver(U0, t_end=duration_s, infiltration=infil_ms)
-        dt_run = time.perf_counter() - t0
-        depth = U_out[0, 0].cpu().numpy().astype("float32")
-
-        ## save all 3 state channels [h, qx, qy] of shape (3, 256, 256)
-
-        state_out = U_out[0].cpu().numpy().astype("float32")
-        depth = state_out[0]
-
-        # append initial water depth h0, rain_ch, and tide_ch -> X shape(9, 256, 256)
-        h0_ch = U0[0, 0].cpu().numpy().astype("float32")[None, :, :]  
-        rain_ch = np.full((1, 256, 256), rain_mmhr, dtype="float32")
-        tide_ch = np.full((1, 256, 256), surge_head, dtype="float32")
-
-
-        x_sample = np.concatenate([x_static, h0_ch,  rain_ch, tide_ch], axis=0)
-        x_list.append(x_sample)
-        y_list.append(state_out)
-        times.append(dt_run)
-        
-        if idx % 25 == 0 or idx == 1:
-            print(
-                f"{city} [{idx}/{len(spec['pairs'])}] rain={rain_mmhr:.2f} mm/hr"
-                f"level={level_m:.2f}m | max_h={depth.max():.2f}m |{dt_run:.2f}s"
+            rain_mmhr = batch[0][0]
+            rates_batch = torch.full((2, 1, 256, 256), rain_mmhr / 3_600_000.0, dtype=torch.float32, device=Device)
+            rain_forcing = RainfallForcing(
+                times = torch.tensor([0.0, duration_s], dtype=torch.float32, device=Device),
+                rates = rates_batch,
             )
             
+            solver = SWE2D(
+            bed_reference=bed,
+            roughness_length=roughness,
+            dx=dx,
+            dy=dy,
+            config=config,
+            train_dem=False,
+            rainfall=rain_forcing,
+             ).to(Device)
+            U0 = torch.zeros((B, 3, 256, 256), dtype=torch.float32, device=Device)
+            if has_water_bc:
+            
+              U0[:, 0] = torch.clamp(levels_t.view(B, 1, 1) - bed.unsqueeze(0), min=0.0)
+              surge_heads = torch.clamp(levels_t - bed.min(), min=0.0).cpu().numpy()
+            else:
+            
+               surge_heads = np.zeros(B, dtype="float32")
+             
+            torch.cuda.synchronize()   
+            t0 = time.perf_counter()
+            with torch.no_grad():
+               U_out, _ = solver(U0, t_end=duration_s, infiltration=infil_ms, boundary_level=levels_t)
+            torch.cuda.synchronize()
+            dt_batch = time.perf_counter() - t0
+             
+
+        
+
+            state_batch = U_out.cpu().numpy().astype("float32")
+            h0_batch = U0[:, 0].cpu().numpy().astype("float32")
+            for i in range(B):
+                rain_ch = np.full((1, 256, 256), batch[i][0], dtype="float32")
+                tide_ch = np.full((1, 256, 256), surge_heads[i], dtype="float32")
+                x_sample = np.concatenate([x_static, h0_batch[i][None, :, :],  rain_ch, tide_ch], axis=0)
+                x_list.append(x_sample)
+                y_list.append(state_batch[i])
+                times.append(dt_batch / B)
+
+            done = start + B
+            print(f"{city} [{done} / {len(pairs)}] batch_time={dt_batch:.2f}s ({dt_batch / B:.2f}s/run) | max_h={state_batch[:, 0].max():.2f}", flush=True)
+
+                  
     np.savez_compressed(
-        rf"C:\vscode\data\{city}_dataset.npz",
+        rf"/kaggle/working/{city}_dataset.npz",
         X = np.stack(x_list, axis=0),
         y = np.stack(y_list, axis=0),
         dx = np.float32(dx),
@@ -156,8 +163,8 @@ def simulate_area(city, duration_s=600.0):
 
 if __name__ == "__main__":
     for c in ["mombasa", "nairobi", "kisumu"]:
+        print("running on", Device)
         simulate_area(c, duration_s=600.0)
-            
 
 
 
