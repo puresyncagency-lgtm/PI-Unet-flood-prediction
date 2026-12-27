@@ -1,4 +1,5 @@
 import time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 from scipy.stats import qmc
@@ -34,7 +35,7 @@ CITY_SCENARIO =  {
         },
 
         
-        "pairs": sample_batched_grid((20.0, 180.0), (0.5, 3.5),  n_rain=16, n_level=16, seed=42),
+        "pairs": sample_batched_grid((20.0, 180.0), (0.5, 3.0),  n_rain=16, n_level=16, seed=42),
         
     },
     
@@ -72,13 +73,13 @@ CITY_SCENARIO =  {
 }
 
 
-def simulate_area(city, duration_s=600.0, batch_size=16):
+def simulate_area(city, duration_s=600.0, batch_size=16, device="cuda:0"):
     spec = CITY_SCENARIO[city]
     data = np.load(spec["npz"])
     x_static = data["x_static"]
-    bed = torch.tensor(data["raw_elev"], dtype=torch.float32, device=Device)
+    bed = torch.tensor(data["raw_elev"], dtype=torch.float32, device=device)
     ## indexed x_static 5 because the output channel has increased to 6 and roughness is the last
-    roughness = torch.tensor(x_static[5], dtype=torch.float32, device=Device)
+    roughness = torch.tensor(x_static[5], dtype=torch.float32, device=device)
     dx = float(data["dx"])
     dy = float(data["dy"])
     x_list, y_list, times = [], [], []
@@ -99,13 +100,13 @@ def simulate_area(city, duration_s=600.0, batch_size=16):
     for start in range(0, len(pairs), batch_size) :
             batch = pairs[start: start + batch_size]
             B = len(batch)
-            rain_t = torch.tensor([p[0] for p in batch], dtype=torch.float32, device=Device)
-            levels_t = torch.tensor([p[1] for p in batch], dtype=torch.float32, device=Device)
+            rain_t = torch.tensor([p[0] for p in batch], dtype=torch.float32, device=device)
+            levels_t = torch.tensor([p[1] for p in batch], dtype=torch.float32, device=device)
 
             rain_mmhr = batch[0][0]
-            rates_batch = torch.full((2, 1, 256, 256), rain_mmhr / 3_600_000.0, dtype=torch.float32, device=Device)
+            rates_batch = torch.full((2, 1, 256, 256), rain_mmhr / 3_600_000.0, dtype=torch.float32, device=device)
             rain_forcing = RainfallForcing(
-                times = torch.tensor([0.0, duration_s], dtype=torch.float32, device=Device),
+                times = torch.tensor([0.0, duration_s], dtype=torch.float32, device=device),
                 rates = rates_batch,
             )
             
@@ -117,8 +118,8 @@ def simulate_area(city, duration_s=600.0, batch_size=16):
             config=config,
             train_dem=False,
             rainfall=rain_forcing,
-             ).to(Device)
-            U0 = torch.zeros((B, 3, 256, 256), dtype=torch.float32, device=Device)
+             ).to(device=device)
+            U0 = torch.zeros((B, 3, 256, 256), dtype=torch.float32, device=device)
             if has_water_bc:
             
               U0[:, 0] = torch.clamp(levels_t.view(B, 1, 1) - bed.unsqueeze(0), min=0.0)
@@ -127,11 +128,11 @@ def simulate_area(city, duration_s=600.0, batch_size=16):
             
                surge_heads = np.zeros(B, dtype="float32")
              
-            torch.cuda.synchronize()   
+            torch.cuda.synchronize(device)   
             t0 = time.perf_counter()
             with torch.no_grad():
                U_out, _ = solver(U0, t_end=duration_s, infiltration=infil_ms, boundary_level=levels_t)
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device)
             dt_batch = time.perf_counter() - t0
              
 
@@ -162,17 +163,16 @@ def simulate_area(city, duration_s=600.0, batch_size=16):
     print(f"saved {city}_dataset.npz | mean solver time: {np.mean(times):.2f}s")
 
 if __name__ == "__main__":
-    for c in ["mombasa", "nairobi", "kisumu"]:
-        print("running on", Device)
-        simulate_area(c, duration_s=600.0)
+    def run_gpu0():
+        simulate_area("mombasa", duration_s=600.0, batch_size=16, device="cuda:0")
+        simulate_area("nairobi", duration_s=600.0, batch_size=16, device="cuda:0")
+    def run_gpu1():
+        simulate_area("kisumu", duration_s=600.0, batch_size=16, device="cuda:1")
 
-
-
-                
-            
-
-                
-        
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f0, f1 = ex.submit(run_gpu0), ex.submit(run_gpu1)
+        f0.result()
+        f1.result()
 
                 
 
